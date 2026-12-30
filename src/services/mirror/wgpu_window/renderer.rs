@@ -1,6 +1,6 @@
 //! wgpu 设备、YUV 纹理、窗口合成及渲染参数。
 
-use super::geometry::chrome_bar_height_for_window;
+use super::geometry::{chrome_bar_height_for_window, toolbar_scale, video_rect_for_window};
 use super::session_control::{compute_screen_corner_radii, query_mirror_audio_enabled, MirrorWindowBackend};
 use super::DecodedYuvFrame;
 use bytemuck::{Pod, Zeroable};
@@ -21,7 +21,7 @@ struct MirrorUniforms {
     chrome_anim: f32, // 0.0 = 完全收起，1.0 = 完全展开
     is_audio_on: u32, // 1 表示电脑端播放，0 表示主屏切回手机或应用窗口本地静音。
     native_titlebar_height: f32, // 物理像素，0 表示由着色器绘制窗口控制键。
-    _pad: u32,
+    toolbar_scale: f32,
 }
 
 const MIRROR_WGSL_SHADER: &str = include_str!("mirror.wgsl");
@@ -77,13 +77,27 @@ impl WgpuMirrorRenderer {
         win_width: u32,
         win_height: u32,
     ) -> anyhow::Result<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN
+        // Windows 投屏窗口使用 WS_EX_NOREDIRECTIONBITMAP，通过 DX12 DirectComposition 视觉对象
+        // （CreateSwapChainForComposition）提供每像素预乘透明合成，避免误选不走 DirectComposition 的后端。
+        #[cfg(target_os = "windows")]
+        let (backends, backend_options) = {
+            let mut opts = wgpu::BackendOptions::default();
+            opts.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+            (wgpu::Backends::DX12, opts)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let (backends, backend_options) = (
+            wgpu::Backends::VULKAN
                 | wgpu::Backends::DX12
                 | wgpu::Backends::METAL
                 | wgpu::Backends::GL,
+            wgpu::BackendOptions::default(),
+        );
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
             flags: wgpu::InstanceFlags::default(),
-            backend_options: wgpu::BackendOptions::default(),
+            backend_options,
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             display: None,
         });
@@ -150,7 +164,17 @@ impl WgpuMirrorRenderer {
             .unwrap_or(caps.formats[0]);
         let is_srgb_surface = format.is_srgb();
 
-        // 在桌面合成器环境下优先选用 `Immediate` 直接提交，避免 `Mailbox` 交换链额外等待一个 VBlank 周期。
+        // Windows DirectComposition 组合交换链优先选用 `Mailbox`（Present(0, 0) 无撕裂标志且免等待 VBlank），
+        // 避免 `Immediate` 携带 `DXGI_PRESENT_ALLOW_TEARING` 与组合交换链冲突；其余平台优先 `Immediate`。
+        #[cfg(target_os = "windows")]
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
+            wgpu::PresentMode::Fifo
+        } else {
+            wgpu::PresentMode::Immediate
+        };
+        #[cfg(not(target_os = "windows"))]
         let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
             wgpu::PresentMode::Immediate
         } else if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
@@ -509,31 +533,14 @@ impl WgpuMirrorRenderer {
     }
 
     pub(super) fn compute_video_rect(&self) -> [f32; 4] {
-        let win_w = (self.surface_config.width as f32).max(1.0);
-        let bar_h = chrome_bar_height_for_window(self.surface_config.height as f32);
-        let top_h = if self.native_titlebar_height > 0.0 {
-            self.native_titlebar_height
-        } else {
-            bar_h
-        };
-        let win_h = (self.surface_config.height as f32).max(top_h + bar_h + 1.0);
-        let pad_x = super::geometry::video_side_inset();
-        let avail_w = (win_w - pad_x * 2.0).max(1.0);
-        let avail_h = (win_h - top_h - bar_h).max(1.0);
-        let canvas_aspect = avail_w / avail_h;
-
-        let (vw, vh) = if canvas_aspect > self.video_aspect {
-            let vh = avail_h;
-            let vw = vh * self.video_aspect;
-            (vw, vh)
-        } else {
-            let vw = avail_w;
-            let vh = vw / self.video_aspect;
-            (vw, vh)
-        };
-        let vx0 = (win_w - vw) * 0.5;
-        let vy0 = top_h + (avail_h - vh) * 0.5;
-        [vx0, vy0, vw.max(1.0), vh.max(1.0)]
+        video_rect_for_window(
+            [
+                self.surface_config.width as f32,
+                self.surface_config.height as f32,
+            ],
+            self.video_aspect,
+            self.native_titlebar_height,
+        )
     }
 
     fn current_corner_radii(&self, video_rect: [f32; 4]) -> [f32; 4] {
@@ -576,10 +583,13 @@ impl WgpuMirrorRenderer {
         let audio_on = query_mirror_audio_enabled(&self.context, &self.source_ip);
         self.last_corner_radii = corner_radii;
         self.last_audio_on = audio_on;
+        let win_width = self.surface_config.width as f32;
+        let win_height = self.surface_config.height as f32;
+        let bar_height = chrome_bar_height_for_window(win_height);
         let uniforms = MirrorUniforms {
-            win_width: self.surface_config.width as f32,
-            win_height: self.surface_config.height as f32,
-            bar_height: chrome_bar_height_for_window(self.surface_config.height as f32),
+            win_width,
+            win_height,
+            bar_height,
             has_video: u32::from(self.has_video),
             video_rect,
             corner_radii,
@@ -590,7 +600,7 @@ impl WgpuMirrorRenderer {
             chrome_anim: self.chrome_anim,
             is_audio_on: u32::from(audio_on),
             native_titlebar_height: self.native_titlebar_height,
-            _pad: 0,
+            toolbar_scale: toolbar_scale(win_width, bar_height, video_rect),
         };
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));

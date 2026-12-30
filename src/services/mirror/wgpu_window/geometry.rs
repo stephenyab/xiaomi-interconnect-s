@@ -9,13 +9,43 @@ pub(super) fn chrome_bar_height_for_window(win_h: f32) -> f32 {
     (win_h * 0.040).round().clamp(42.0, 72.0)
 }
 
-/// Win32 的缩放框在客户区之外，客户区内另留可抓取的侧边，单位为物理像素。
+/// 三端统一的视频左右外壳描边留白（物理像素），与 `mirror.wgsl` 的 `sx0 = vx0 - 2.0` 严格对齐。
 pub(super) fn video_side_inset() -> f32 {
-    if cfg!(target_os = "windows") {
-        12.0
+    2.0
+}
+
+/// 按上下栏与左右描边留白等比居中，返回客户区物理像素坐标和尺寸。
+/// `native_titlebar_height` 为 0 时，上下栏同高。
+pub(super) fn video_rect_for_window(
+    [win_w, win_h]: [f32; 2],
+    video_aspect: f32,
+    native_titlebar_height: f32,
+) -> [f32; 4] {
+    let win_w = win_w.max(1.0);
+    let bar_h = chrome_bar_height_for_window(win_h);
+    let top_h = if native_titlebar_height > 0.0 {
+        native_titlebar_height
     } else {
-        2.0
-    }
+        bar_h
+    };
+    let avail_w = (win_w - video_side_inset() * 2.0).max(1.0);
+    let avail_h = (win_h - top_h - bar_h).max(1.0);
+    let (vw, vh) = if avail_w / avail_h > video_aspect {
+        (avail_h * video_aspect, avail_h)
+    } else {
+        (avail_w, avail_w / video_aspect)
+    };
+    let vx0 = (win_w - vw) * 0.5;
+    let vy0 = top_h + (avail_h - vh) * 0.5;
+    [vx0, vy0, vw.max(1.0), vh.max(1.0)]
+}
+
+/// 自绘顶栏的绘制与命中共用比例。两组按钮各占 92 + 15 像素，中间留 6 像素间隔。
+pub(super) fn toolbar_scale(win_w: f32, bar_h: f32, rect: [f32; 4]) -> f32 {
+    let left = (rect[0] - video_side_inset()).max(0.0);
+    let right = (rect[0] + rect[2] + video_side_inset()).min(win_w);
+    let shell_width = (right - left).max(1.0);
+    (bar_h / 42.0).clamp(1.0, 2.2).min(shell_width / 220.0)
 }
 
 /// 计算给定逻辑窗口高度对应的顶部与底部装饰栏逻辑高度，严格匹配渲染器物理像素公式。
@@ -142,4 +172,25 @@ pub(super) fn compute_initial_window_geometry(
     initial_aspect: f32,
 ) -> (u32, u32, i32, i32) {
     compute_initial_window_geometry_for_display(screen_w, screen_h, initial_aspect, 1.0, 0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn side_inset_is_uniform_without_dead_gutter() {
+        assert_eq!(video_side_inset(), 2.0);
+        for aspect in [1200.0 / 2670.0, 2670.0 / 1200.0] {
+            let (win_w, win_h) = compute_window_size_for_aspect(1920, 1080, aspect, 1.0);
+            let bar_h = chrome_bar_height_for_window(win_h as f32);
+            let avail_w = (win_w as f32) - 2.0 * video_side_inset();
+            let avail_h = (win_h as f32) - 2.0 * bar_h;
+            let fitted_w = (avail_h * aspect).min(avail_w);
+            assert!(
+                (avail_w - fitted_w).abs() <= 1.5,
+                "aspect {aspect:.4}: 窗口宽 {win_w} 扣除 4px 描边后应紧贴视频宽 {fitted_w:.1}"
+            );
+        }
+    }
 }

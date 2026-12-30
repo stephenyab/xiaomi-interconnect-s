@@ -465,6 +465,23 @@ check_absent \
     'codesign\s+--force\s+--deep' \
     scripts/package_release_macos.sh scripts/dev_install_macos.sh
 
+# Windows 投屏窗口 WM_PAINT 与首帧/重建补绘防回退门禁
+if ! rg -q 'WM_PAINT' src/services/mirror/wgpu_window/windows.rs \
+    || ! rg -q '\b(ValidateRect|BeginPaint)\b' src/services/mirror/wgpu_window/windows.rs; then
+    echo "[门禁失败] Windows 投屏窗口必须处理 WM_PAINT 并校验更新区域（ValidateRect/BeginPaint）"
+    echo "src/services/mirror/wgpu_window/windows.rs"
+    echo
+    FAILED=1
+fi
+
+WIN_RENDER_CALLS="$(rg '\.render_frame\(\)' src/services/mirror/wgpu_window/windows.rs | rg -v '^\s*//' | wc -l | tr -d ' ')" || WIN_RENDER_CALLS=0
+if [[ "${WIN_RENDER_CALLS}" != "1" ]] || ! rg -q 'present_with' src/services/mirror/wgpu_window/windows.rs; then
+    echo "[门禁失败] Windows 投屏窗口必须通过单一呈现入口（present_with）检查 RenderOutcome，禁止散落裸调用 render_frame()"
+    echo "src/services/mirror/wgpu_window/windows.rs (render_frame 调用数=${WIN_RENDER_CALLS:-0})"
+    echo
+    FAILED=1
+fi
+
 # Windows 应用图标防回退门禁：防止 build-dependencies 或 build.rs 误按宿主机 cfg 跳过交叉编译资源嵌入。
 if [[ ! -f "assets/images/app_icon.ico" ]]; then
     echo "[门禁失败] 缺少 Windows 应用图标资源 assets/images/app_icon.ico"
@@ -507,6 +524,36 @@ fi
 if ! python3 scripts/check_pe_icon.py --self-test >/dev/null; then
     echo "[门禁失败] scripts/check_pe_icon.py --self-test 自检失败"
     echo "scripts/check_pe_icon.py"
+    echo
+    FAILED=1
+fi
+
+# Windows 投屏无边框透明自绘壳防回退门禁
+check_absent \
+    "Windows 投屏窗口禁止恢复系统原生标题栏样式 WS_OVERLAPPEDWINDOW / WS_CAPTION" \
+    '\b(WS_OVERLAPPEDWINDOW|WS_CAPTION)\b' \
+    src/services/mirror/wgpu_window/windows.rs \
+    src/services/mirror/wgpu_window/windows/frame.rs
+
+if ! rg -q 'WM_NCCALCSIZE' src/services/mirror/wgpu_window/windows.rs \
+    || ! rg -q 'WM_NCHITTEST' src/services/mirror/wgpu_window/windows.rs; then
+    echo "[门禁失败] Windows 投屏窗口必须处理 WM_NCCALCSIZE 与 WM_NCHITTEST 以消除原生外框并支持八向缩放"
+    echo "src/services/mirror/wgpu_window/windows.rs"
+    echo
+    FAILED=1
+fi
+
+if ! rg -q 'WS_EX_NOREDIRECTIONBITMAP' src/services/mirror/wgpu_window/windows/frame.rs \
+    || ! rg -q 'DwmSetWindowAttribute' src/services/mirror/wgpu_window/windows/frame.rs; then
+    echo "[门禁失败] Windows 投屏窗口必须启用 WS_EX_NOREDIRECTIONBITMAP 并通过 DwmSetWindowAttribute 关闭 DWM 外框与系统圆角"
+    echo "src/services/mirror/wgpu_window/windows/frame.rs"
+    echo
+    FAILED=1
+fi
+
+if ! rg -q 'DxgiFromVisual' src/services/mirror/wgpu_window/renderer.rs; then
+    echo "[门禁失败] Windows 投屏渲染器必须配置 DxgiFromVisual（DirectComposition）以支持每像素透明合成"
+    echo "src/services/mirror/wgpu_window/renderer.rs"
     echo
     FAILED=1
 fi
