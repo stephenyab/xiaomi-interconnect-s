@@ -63,34 +63,30 @@ Running a platform packaging script produces installers and `.sha256` checksum f
   - `dist/xiaomi-interconnect-*.deb`: System-wide package. Pick the file matching your host architecture in `dist/` and install with `sudo apt install ./<filename>.deb`.
   - `dist/xiaomi-interconnect-*.tar.gz`: Extract and run `./install.sh` (single-user installation into `~/.local/opt/xiaomi-interconnect`); uninstall with `~/.local/opt/xiaomi-interconnect/uninstall.sh`.
 
-### On-Demand Packaging Without Creating a Release
+### On-Demand Windows Packaging Without Creating a Release
 
-In GitHub Actions, open **Package → Run workflow**, choose a branch, and select one or more platforms. Only Linux is selected by default. If all platforms are unchecked, the workflow stops and asks you to pick at least one.
+In GitHub Actions, open **Package → Run workflow** and choose a branch. CI builds only the Windows x64 application, on a GitHub-hosted `windows-latest` runner, using `scripts/package_release.ps1`; Linux and macOS application packages are no longer built in CI.
 
 | Platform | Architectures | Packages |
 | :--- | :--- | :--- |
-| Linux | amd64, ARM64, LoongArch64, RISC-V 64 | DEB, RPM, tar.gz, plus optional amd64 and ARM64 AppImage |
 | Windows | x64 | ZIP |
-| macOS | Apple Silicon, Intel | DMG, ZIP |
 
-Download the packages and checksums from the run's **Artifacts** (retained for 3 days). Selected platforms share the version string `<version>-test.<run_id>.<run_attempt>` and never create or overwrite Git tags or Releases. Stable and Nightly releases invoke the same workflow via **Release**, building all platforms with their respective version numbers and build IDs.
+Download `xiaomi-interconnect-<version>-windows-x64.zip` and its `.sha256` from the run's **Artifacts** (`windows-dist`, retained for 3 days). Each run uses the version string `<version>-test.<run_id>.<run_attempt>` and never creates or overwrites Git tags or Releases. Stable and Nightly releases invoke the same workflow via **Release**, building the Windows package with their own version numbers and build IDs.
 
 ### Linux RPM Packaging
 
-The self-hosted Linux runner builds the `amd64` DEB, `tar.gz`, and optional AppImage without requiring Docker. A GitHub-hosted runner builds `linux-rpm` (including `.rpm.sha256`) from `linux-deb`. ARM64, LoongArch64, and RISC-V 64 are cross-built separately and uploaded as `linux-cross-arm64`, `linux-cross-loong64`, and `linux-cross-riscv64`, each with RPM checksums in its `.sha256` file. Release aggregates all package checksums into `SHA256SUMS.txt`.
-
-RPM and DEB packages share the same binaries and installation directory; only RPM includes the `data/installed-by-rpm` marker file inside the install directory. The in-app updater checks this marker to download the matching RPM architecture, verifies it, and hands it to the system (or lets you copy a `dnf` install command). If a matching RPM is missing, it does not fall back to DEB.
-
-After a local Linux build on Debian / Ubuntu, you can generate an RPM in the same directory as the `.deb`:
+CI no longer builds Linux packages. After a local Linux build on Debian / Ubuntu, you can generate an RPM in the same directory as the `.deb`:
 
 ```bash
 sudo apt install rpm rpm2cpio cpio binutils
 bash scripts/packaging/package_rpm.sh dist/xiaomi-interconnect-*-linux-amd64.deb
 ```
 
+RPM and DEB packages share the same binaries and installation directory; only RPM includes the `data/installed-by-rpm` marker file inside the install directory. The in-app updater checks this marker to download the matching RPM architecture, verifies it, and hands it to the system (or lets you copy a `dnf` install command). If a matching RPM is missing, it does not fall back to DEB.
+
 ### Linux ARM64 Cross-Packaging
 
-On x86_64 Linux, first prepare `gcc-aarch64-linux-gnu`, the matching binutils, and a Debian target sysroot containing ARM64 development libraries by following the [Linux cross-build steps in the Package workflow](../.github/workflows/package.yml). Both the cross-toolchain and target libraries are required; adding the Rust target alone is not enough to link desktop dependencies.
+On x86_64 Linux, first prepare `gcc-aarch64-linux-gnu`, the matching binutils, and a Debian target sysroot containing the ARM64 development libraries listed under [System Dependencies](#1-system-dependencies-first-time-setup). Both the cross-toolchain and target libraries are required; adding the Rust target alone is not enough to link desktop dependencies.
 
 ```bash
 rustup target add aarch64-unknown-linux-gnu

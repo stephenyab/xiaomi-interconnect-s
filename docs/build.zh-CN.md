@@ -63,34 +63,30 @@ rustup default stable
   - `dist/xiaomi-interconnect-*.deb` 用于系统级安装。在 `dist/` 中选择与本机架构匹配的文件，用 `sudo apt install ./文件名.deb` 安装。
   - `dist/xiaomi-interconnect-*.tar.gz`：解压后执行 `./install.sh`（单用户安装至 `~/.local/opt/xiaomi-interconnect`），卸载执行 `~/.local/opt/xiaomi-interconnect/uninstall.sh`。
 
-### 按平台打包，不发布 Release
+### 按需打包 Windows 应用（不发布 Release）
 
-在 GitHub Actions 中选择 **Package → Run workflow**，选择分支，勾选一个或多个平台。默认只勾选 Linux。全部取消勾选时，工作流会提示至少选择一个平台并停止。
+在 GitHub Actions 中选择 **Package → Run workflow**，选择分支即可。CI 只构建 Windows x64 应用，运行在 GitHub 托管的 `windows-latest` 运行器上，调用 `scripts/package_release.ps1`；Linux 和 macOS 应用包不再由 CI 构建。
 
 | 平台 | 架构 | 安装包 |
 | :--- | :--- | :--- |
-| Linux | amd64、ARM64、LoongArch64、RISC-V 64 | DEB、RPM、tar.gz，另有可选的 amd64 和 ARM64 AppImage |
 | Windows | x64 | ZIP |
-| macOS | Apple Silicon、Intel | DMG、ZIP |
 
-完成后从该次运行的 **Artifacts** 下载安装包和校验文件，保留期为 3 天。所选平台共用 `版本号-test.运行ID.尝试次数`，不会创建或覆盖标签和 Release。正式版和 Nightly 通过 **Release** 调用同一工作流，构建全部平台并使用各自的版本号与构建标识。
+完成后从该次运行的 **Artifacts** 下载 `windows-dist` 中的 `xiaomi-interconnect-<版本>-windows-x64.zip` 与 `.sha256`，保留期为 3 天。每次运行使用 `版本号-test.运行ID.尝试次数` 作为版本号，不会创建或覆盖标签和 Release。正式版和 Nightly 通过 **Release** 调用同一工作流，使用各自的版本号与构建标识构建 Windows 安装包。
 
 ### Linux RPM 打包
 
-自托管 Linux 运行器负责生成 amd64 的 DEB、tar.gz 和可选的 AppImage，无需安装 Docker。GitHub 托管运行器从 `linux-deb` 生成 `linux-rpm`（含 `.rpm.sha256`）。ARM64、LoongArch64 和 RISC-V 64 分别交叉构建并上传到 `linux-cross-arm64`、`linux-cross-loong64` 和 `linux-cross-riscv64`，各自的 `.sha256` 包含 RPM 校验值。Release 汇总全部安装包到 `SHA256SUMS.txt`。
-
-RPM 与 DEB 使用相同的二进制和安装目录。只有 RPM 在安装目录内附带 `data/installed-by-rpm` 标记。应用内更新据此下载同架构的 RPM，校验后交给系统打开，也可复制 `dnf` 安装命令。缺少对应 RPM 时不会回退到 DEB。
-
-本地完成 Linux 打包后，可在 Debian / Ubuntu 上执行以下命令，RPM 默认输出到 DEB 所在目录。
+CI 不再构建 Linux 安装包。本地在 Debian / Ubuntu 完成 Linux 打包后，可执行以下命令在 DEB 所在目录生成 RPM：
 
 ```bash
 sudo apt install rpm rpm2cpio cpio binutils
 bash scripts/packaging/package_rpm.sh dist/xiaomi-interconnect-*-linux-amd64.deb
 ```
 
+RPM 与 DEB 使用相同的二进制和安装目录。只有 RPM 在安装目录内附带 `data/installed-by-rpm` 标记。应用内更新据此下载同架构的 RPM，校验后交给系统打开，也可复制 `dnf` 安装命令。缺少对应 RPM 时不会回退到 DEB。
+
 ### Linux ARM64 交叉打包
 
-在 x86_64 Linux 上，先按 [Package 工作流的 Linux 交叉构建步骤](../.github/workflows/package.yml) 准备 `gcc-aarch64-linux-gnu`、对应的 binutils 和包含 ARM64 开发库的 Debian 目标根目录。交叉工具链和目标库都要配置，单独添加 Rust 目标不足以链接桌面依赖。
+在 x86_64 Linux 上，先按[系统依赖](#1-系统依赖首次准备)中的 Linux 部分准备 `gcc-aarch64-linux-gnu`、对应的 binutils 和包含 ARM64 开发库的 Debian 目标根目录。交叉工具链和目标库都要配置，单独添加 Rust 目标不足以链接桌面依赖。
 
 ```bash
 rustup target add aarch64-unknown-linux-gnu

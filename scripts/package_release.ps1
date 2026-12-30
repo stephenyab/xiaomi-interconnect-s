@@ -161,7 +161,9 @@ if (-not $NoZip) {
         Remove-Item -LiteralPath $ZipPath -Force
     }
     Compress-Archive -Path $ReleaseDir -DestinationPath $ZipPath -CompressionLevel Optimal
-    $hash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash
+    $hash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    # 与 Linux 侧脚本和 CI 发布清单保持同一格式：“<sha256>  <文件名>”，供自动更新校验读取。
+    Set-Content -LiteralPath "$ZipPath.sha256" -Value "$hash  $ReleaseName.zip" -Encoding ascii
     $size = [math]::Round((Get-Item -LiteralPath $ZipPath).Length / 1MB, 1)
     Write-Host "已生成 $ZipPath ($size MB)"
     Write-Host "SHA256 $hash"

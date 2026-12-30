@@ -27,7 +27,7 @@ env:
   PYTHONUTF8: '1'
   PYTHONIOENCODING: 'utf-8'
 
-# 同通道串行执行，避免自托管运行器与滚动 nightly 标签发生并发竞争。
+# 同通道串行执行，避免滚动 nightly 标签发生并发竞争。
 concurrency:
   group: release-${{ inputs.channel }}
   cancel-in-progress: false
@@ -35,8 +35,8 @@ concurrency:
 jobs:
   prepare:
     # 统一计算本次发布的版本、标签与 build_id 作为全流水线单一事实源，
-    # 并在编译前完成正式版 Tag 冲突预检，避免跨平台长耗时构建后才发现版本冲突。
-    runs-on: [self-hosted, linux, x64]
+    # 并在编译前完成正式版 Tag 冲突预检，避免长耗时构建后才发现版本冲突。
+    runs-on: ubuntu-latest
     outputs:
       channel: ${{ steps.meta.outputs.channel }}
       base_version: ${{ steps.meta.outputs.base_version }}
@@ -140,7 +140,7 @@ jobs:
 
   publish-release:
     needs: [prepare, package]
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
@@ -149,48 +149,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Download Linux tar.gz artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: linux-tarball
-          path: release-assets
-
-      - name: Download Linux DEB artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: linux-deb
-          path: release-assets
-
-      - name: Download Linux RPM artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: linux-rpm
-          path: release-assets
-
-      - name: Download Linux AppImage artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: linux-appimage
-          path: release-assets
-        continue-on-error: true  # AppImage 可能未生成（if-no-files-found: warn）
-
-      - name: Download Linux cross artifacts
-        uses: actions/download-artifact@v8
-        with:
-          pattern: linux-cross-*
-          merge-multiple: true
-          path: release-assets
-
       - name: Download Windows artifacts
         uses: actions/download-artifact@v8
         with:
           name: windows-dist
-          path: release-assets
-
-      - name: Download macOS artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: macos-dist
           path: release-assets
 
       - name: 生成统一校验清单 (SHA256SUMS.txt)
@@ -334,15 +296,8 @@ jobs:
           lines.extend([
               "",
               "### 安装包说明",
-              f"- **Linux AppImage**：`xiaomi-interconnect-{release_version}-linux-amd64.AppImage`（单文件免安装，赋予执行权限直接运行）",
-              f"- **Debian / Ubuntu**：`xiaomi-interconnect-{release_version}-linux-amd64.deb`（`sudo dpkg -i` 系统级安装）",
-              f"- **Fedora**：`xiaomi-interconnect-{release_version}-linux-amd64.rpm`（`sudo dnf install ./文件名.rpm` 安装或升级）",
-              f"- **Linux 便携归档**：`xiaomi-interconnect-{release_version}-linux-amd64.tar.gz`（含 `install.sh` 单用户安装脚本）",
-              "- **Linux ARM64、LoongArch64 和 RISC-V 64** 提供后缀分别为 `linux-arm64`、`linux-loong64` 和 `linux-riscv64` 的 `.tar.gz`、`.deb` 和 `.rpm`。ARM64 的 AppImage 以本次发布附件为准。",
               f"- **Windows x64**：`xiaomi-interconnect-{release_version}-windows-x64.zip`（解压后直接运行 `xiaomi_interconnect.exe`）",
-              f"- **macOS Apple Silicon (M 系列)**：`xiaomi-interconnect-{release_version}-macos-arm64.dmg` / `.zip`（拖入「应用程序」后运行；未公证版本首次打开如遇提示请在系统设置「隐私与安全性」中放行）",
-              f"- **macOS Intel**：`xiaomi-interconnect-{release_version}-macos-x86_64.dmg` / `.zip`",
-              "- **完整性校验**：`SHA256SUMS.txt`（以及各平台独立 `.sha256` 文件）",
+              "- **完整性校验**：`SHA256SUMS.txt`（以及 Windows 发布包独立的 `.sha256` 文件）",
           ])
 
           pathlib.Path("RELEASE_NOTES.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -382,25 +337,7 @@ jobs:
           repo = os.environ["REPO"]
 
           suffix_map = [
-              ("-macos-arm64.zip", "macos-arm64", "zip"),
-              ("-macos-arm64.dmg", "macos-arm64", "dmg"),
-              ("-macos-x86_64.zip", "macos-x86_64", "zip"),
-              ("-macos-x86_64.dmg", "macos-x86_64", "dmg"),
               ("-windows-x64.zip", "windows-x64", "zip"),
-              ("-linux-amd64.AppImage", "linux-amd64", "appimage"),
-              ("-linux-amd64.tar.gz", "linux-amd64", "tar.gz"),
-              ("-linux-amd64.deb", "linux-amd64", "deb"),
-              ("-linux-amd64.rpm", "linux-amd64", "rpm"),
-              ("-linux-arm64.AppImage", "linux-arm64", "appimage"),
-              ("-linux-arm64.tar.gz", "linux-arm64", "tar.gz"),
-              ("-linux-arm64.deb", "linux-arm64", "deb"),
-              ("-linux-arm64.rpm", "linux-arm64", "rpm"),
-              ("-linux-loong64.tar.gz", "linux-loong64", "tar.gz"),
-              ("-linux-loong64.deb", "linux-loong64", "deb"),
-              ("-linux-loong64.rpm", "linux-loong64", "rpm"),
-              ("-linux-riscv64.tar.gz", "linux-riscv64", "tar.gz"),
-              ("-linux-riscv64.deb", "linux-riscv64", "deb"),
-              ("-linux-riscv64.rpm", "linux-riscv64", "rpm"),
           ]
 
           assets = []
@@ -434,16 +371,8 @@ jobs:
                   "size": file_path.stat().st_size,
               })
 
-          required_platforms = {"windows-x64", "macos-arm64", "macos-x86_64"}
+          required_platforms = {"windows-x64"}
           missing = sorted(required_platforms - {item["platform"] for item in assets})
-          # 每个 Linux 架构都必须提供两种系统安装包和便携归档，AppImage 可选。
-          available = {(item["platform"], item["kind"]) for item in assets}
-          missing.extend(
-              f"{platform}.{kind}"
-              for platform in ("linux-amd64", "linux-arm64", "linux-loong64", "linux-riscv64")
-              for kind in ("deb", "rpm", "tar.gz")
-              if (platform, kind) not in available
-          )
           if missing:
               print(f"::error::update-manifest.json 缺少平台产物: {', '.join(missing)}", file=sys.stderr)
               sys.exit(1)
@@ -513,7 +442,7 @@ jobs:
           set -euo pipefail
 
           if [[ "$CHANNEL" == "nightly" ]]; then
-            # 仅在三端全部构建成功后才删除上一期 nightly Release，
+            # 仅在本次 Windows 打包成功后才删除上一期 nightly Release，
             # 防止带旧日期/SHA 的历史安装包堆积，同时刷新发布时间戳。
             RESPONSE=$(curl -sS -w "\n%{http_code}" \
               -H "Accept: application/vnd.github+json" \
