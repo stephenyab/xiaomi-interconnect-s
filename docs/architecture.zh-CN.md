@@ -120,7 +120,7 @@ xiaomi-interconnect/
 │   ├── xiaomi_continuity_wire_invariants.md # 字节级线路不变量规范
 │   ├── service_api.md                  # 进程内服务 API 契约
 │   └── ui_architecture_and_modal_invariants.md # GPUI 桌面端 UI 架构与模态弹窗规范
-├── .github/workflows/                  # CI 与 Windows Release / Nightly 自动发布流水线 (release.yml)
+├── .github/workflows/                  # CI 与 Windows Release / Nightly 自动发布流水线 (release.yml, package.yml)
 ├── assets/                             # 源图片、桌面模板、assets/macos/（图标与 Finder Sync 扩展）与 assets/windows/gpui_d3d11_shaders/
 ├── scripts/                            # 三端打包脚本 (.sh / .ps1)、packaging/ 安装卸载脚本、macOS 开发脚本、check_arch.sh 门禁
 ├── Cargo.toml / Cargo.lock             # 主应用清单与锁文件（通过 path 依赖 interconnect-sdk/）

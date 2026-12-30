@@ -1,6 +1,7 @@
 name: Package
 
 on:
+  # 仅手动触发：构建 Windows x64 应用，成功后更新滚动 nightly 预发布。
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -22,24 +23,37 @@ jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
+      base_version: ${{ steps.meta.outputs.base_version }}
       release_version: ${{ inputs.release_version || steps.meta.outputs.release_version }}
       build_id: ${{ inputs.build_id || steps.meta.outputs.build_id }}
+      title: ${{ steps.meta.outputs.title }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      build_time_iso: ${{ steps.meta.outputs.build_time_iso }}
     steps:
       - name: Checkout repository
         if: ${{ !inputs.release_version }}
         uses: actions/checkout@v7
 
-      - name: 生成测试版本号与构建标识
-        # 手动触发时生成 test 版本号；由 Release 调用时直接复用其传入的版本与构建标识。
+      - name: 生成 Nightly 版本号与构建标识
+        # 手动触发时生成 nightly 版本号，供构建与滚动预发布共用；由 Release 调用时直接复用其传入的版本与构建标识。
         id: meta
         if: ${{ !inputs.release_version }}
         run: |
           set -euo pipefail
           base=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -1)
           [[ "$base" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
-          version="${base}-test.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}"
-          echo "release_version=$version" >> "$GITHUB_OUTPUT"
-          echo "build_id=${version}+${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+          short_sha=$(git rev-parse --short=7 HEAD)
+          build_ts=$(date -u +%Y%m%d%H%M%S)
+          build_date="${build_ts:0:8}"
+          version="${base}-nightly.${build_date}.${short_sha}"
+          {
+            echo "base_version=${base}"
+            echo "release_version=${version}"
+            echo "build_id=${version}+${build_ts}"
+            echo "title=Xiaomi Interconnect Nightly (${build_date} · ${short_sha})"
+            echo "short_sha=${short_sha}"
+            echo "build_time_iso=$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          } >> "$GITHUB_OUTPUT"
 
   build-windows:
     needs: prepare
@@ -86,3 +100,329 @@ jobs:
             dist/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-windows-x64.zip.sha256
           if-no-files-found: error
           retention-days: 3
+
+  publish-nightly:
+    # 仅手动触发 Package 时发布滚动预发布。Release 复用本工作流时会传入 release_version，
+    # 此时必须跳过：被调用工作流的 github.event_name 仍是调用方的 workflow_dispatch。
+    needs: [prepare, build-windows]
+    if: ${{ !inputs.release_version }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # 串行化 nightly 发布阶段，避免并发运行互相删除或覆盖最新一期附件。
+    concurrency:
+      group: nightly-release-publish
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      BASE_VERSION: ${{ needs.prepare.outputs.base_version }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
+      TAG: nightly
+      TITLE: ${{ needs.prepare.outputs.title }}
+      BUILD_ID: ${{ needs.prepare.outputs.build_id }}
+      SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+      BUILD_TIME_ISO: ${{ needs.prepare.outputs.build_time_iso }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-dist
+          path: release-assets
+
+      - name: 生成统一校验清单 (SHA256SUMS.txt)
+        run: |
+          set -euo pipefail
+          (
+            cd release-assets
+            shopt -s nullglob
+            PKG_FILES=()
+            for f in xiaomi-interconnect-*; do
+              case "$f" in
+                *.sha256) continue ;;
+              esac
+              PKG_FILES+=("$f")
+            done
+            if [[ "${#PKG_FILES[@]}" -eq 0 ]]; then
+              echo "::error::release-assets 目录中未找到任何安装包文件"
+              exit 1
+            fi
+            sha256sum "${PKG_FILES[@]}" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: 生成发布说明 (RELEASE_NOTES.md)
+        run: |
+          set -euo pipefail
+
+          # 仅选取语义化正式版标签（vX.Y.Z）作为变更基线，排除 nightly 等预发布标签。
+          PREV_TAG=$(git tag --list 'v*' --sort=-version:refname \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            | head -n 1 || true)
+          export PREV_TAG
+
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import subprocess
+
+          release_version = os.environ["RELEASE_VERSION"]
+          short_sha = os.environ["SHORT_SHA"]
+          build_time_iso = os.environ["BUILD_TIME_ISO"]
+          github_sha = os.environ["GITHUB_SHA"]
+          ref_name = os.environ["GITHUB_REF_NAME"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          prev_tag = os.environ.get("PREV_TAG", "").strip()
+
+          git_range = [f"{prev_tag}..HEAD"] if prev_tag else ["-n", "20", "HEAD"]
+          proc = subprocess.run(
+              ["git", "log", *git_range, "--no-merges", "--pretty=format:%h\t%s"],
+              check=False,
+              text=True,
+              stdout=subprocess.PIPE,
+          )
+          raw_commits = []
+          for line in proc.stdout.splitlines():
+              if "\t" not in line:
+                  continue
+              sha, subj = line.split("\t", 1)
+              subj = subj.strip()
+              if subj:
+                  raw_commits.append((sha.strip(), subj))
+
+          cc_re = re.compile(r"^([a-zA-Z]+)(?:\([^)]*\))?(!)?:\s*(.+)$")
+          buckets = {"新增": [], "修复": [], "优化": [], "更新": []}
+          ignored_types = {"ci", "chore", "docs", "test", "style", "build"}
+
+          for sha, subj in raw_commits:
+              m = cc_re.match(subj)
+              if m:
+                  kind = m.group(1).lower()
+                  breaking = bool(m.group(2))
+                  desc = m.group(3).strip()
+                  if not desc:
+                      continue
+                  if kind == "feat" or breaking:
+                      buckets["新增"].append(f"- {desc} (`{sha}`)")
+                  elif kind == "fix":
+                      buckets["修复"].append(f"- {desc} (`{sha}`)")
+                  elif kind in ("perf", "refactor"):
+                      buckets["优化"].append(f"- {desc} (`{sha}`)")
+                  elif kind in ignored_types:
+                      continue
+                  else:
+                      buckets["更新"].append(f"- {desc} (`{sha}`)")
+              else:
+                  buckets["更新"].append(f"- {subj} (`{sha}`)")
+
+          if not any(buckets.values()):
+              if raw_commits:
+                  for sha, subj in raw_commits[:10]:
+                      m = cc_re.match(subj)
+                      desc = m.group(3).strip() if m else subj
+                      buckets["更新"].append(f"- {desc} (`{sha}`)")
+              elif prev_tag:
+                  buckets["更新"].append(f"- 基于 {prev_tag} 当前提交构建，无新增提交")
+              else:
+                  buckets["更新"].append("- 常规维护与构建更新")
+
+          lines = [
+              "> [!WARNING]",
+              f"> **Nightly 预发布构建（Pre-release）**：此版本基于开发分支最新代码构建，仅供抢先体验与问题验证，可能包含未完全验证的改动；日常稳定使用请前往 [Latest Release](https://github.com/{repo}/releases/latest)。",
+              "",
+              f"- **构建版本**：`{release_version}`",
+              f"- **构建提交**：`{github_sha}`（引用：`{ref_name}`）",
+              f"- **构建时间**：`{build_time_iso}`",
+              "",
+              f"## 自 {prev_tag} 以来的变更" if prev_tag else f"## 近期变更 ({short_sha})",
+          ]
+
+          for title in ("新增", "修复", "优化", "更新"):
+              items = buckets[title]
+              if not items:
+                  continue
+              lines.append("")
+              lines.append(f"### {title}")
+              lines.extend(items)
+
+          lines.extend([
+              "",
+              "### 安装包说明",
+              f"- **Windows x64**：`xiaomi-interconnect-{release_version}-windows-x64.zip`（解压后直接运行 `xiaomi_interconnect.exe`）",
+              "- **完整性校验**：`SHA256SUMS.txt`（以及 Windows 发布包独立的 `.sha256` 文件）",
+          ])
+
+          pathlib.Path("RELEASE_NOTES.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+
+      - name: 生成自动更新清单 (update-manifest.json)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHANNEL: nightly
+          GIT_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import sys
+          import urllib.request
+
+          assets_dir = pathlib.Path("release-assets")
+          sums_path = assets_dir / "SHA256SUMS.txt"
+          notes_path = pathlib.Path("RELEASE_NOTES.md")
+
+          channel = os.environ["CHANNEL"]
+          base_version = os.environ["BASE_VERSION"]
+          release_version = os.environ["RELEASE_VERSION"]
+          tag = os.environ["TAG"]
+          build_id = os.environ["BUILD_ID"]
+          git_sha = os.environ["GIT_SHA"]
+          build_time_iso = os.environ["BUILD_TIME_ISO"]
+          repo = os.environ["REPO"]
+
+          suffix_map = [
+              ("-windows-x64.zip", "windows-x64", "zip"),
+          ]
+
+          assets = []
+          for raw_line in sums_path.read_text(encoding="utf-8").splitlines():
+              line = raw_line.strip()
+              if not line:
+                  continue
+              parts = line.split()
+              if len(parts) < 2:
+                  continue
+              digest = parts[0].lower()
+              name = parts[-1].lstrip("*")
+              matched = None
+              for suffix, platform, kind in suffix_map:
+                  if name.endswith(suffix):
+                      matched = (platform, kind)
+                      break
+              if matched is None:
+                  continue
+              file_path = assets_dir / name
+              if not file_path.is_file():
+                  print(f"::error::SHA256SUMS.txt 引用的产物不存在: {name}", file=sys.stderr)
+                  sys.exit(1)
+              platform, kind = matched
+              assets.append({
+                  "name": name,
+                  "platform": platform,
+                  "kind": kind,
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+                  "sha256": digest,
+                  "size": file_path.stat().st_size,
+              })
+
+          required_platforms = {"windows-x64"}
+          missing = sorted(required_platforms - {item["platform"] for item in assets})
+          if missing:
+              print(f"::error::update-manifest.json 缺少平台产物: {', '.join(missing)}", file=sys.stderr)
+              sys.exit(1)
+
+          recent_releases = []
+          gh_token = os.environ.get("GH_TOKEN", "").strip()
+          semver_tag_re = re.compile(r"^v?(\d+\.\d+\.\d+)$")
+          if gh_token:
+              try:
+                  req = urllib.request.Request(
+                      f"https://api.github.com/repos/{repo}/releases?per_page=15",
+                      headers={
+                          "Accept": "application/vnd.github+json",
+                          "Authorization": f"Bearer {gh_token}",
+                          "X-GitHub-Api-Version": "2022-11-28",
+                          "User-Agent": "xiaomi-interconnect-ci",
+                      },
+                  )
+                  with urllib.request.urlopen(req, timeout=10) as resp:
+                      items = json.loads(resp.read().decode("utf-8"))
+                  for item in items:
+                      if item.get("draft") or item.get("prerelease"):
+                          continue
+                      item_tag = (item.get("tag_name") or "").strip()
+                      if not item_tag or item_tag == tag:
+                          continue
+                      matched_ver = semver_tag_re.match(item_tag)
+                      if not matched_ver:
+                          continue
+                      recent_releases.append({
+                          "version": matched_ver.group(1),
+                          "published_at_utc": item.get("published_at") or "",
+                          "notes_markdown": item.get("body") or "",
+                      })
+                      if len(recent_releases) >= 8:
+                          break
+              except Exception as err:
+                  print(f"::warning::拉取历史正式版日志失败，跳过 recent_releases 聚合: {err}", file=sys.stderr)
+
+          manifest = {
+              "schema_version": 1,
+              "channel": channel,
+              "base_version": base_version,
+              "release_version": release_version,
+              "tag": tag,
+              "build_id": build_id,
+              "git_sha": git_sha,
+              "published_at_utc": build_time_iso,
+              "html_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "notes_markdown": notes_path.read_text(encoding="utf-8") if notes_path.is_file() else "",
+              "recent_releases": recent_releases,
+              "assets": assets,
+          }
+
+          out_path = assets_dir / "update-manifest.json"
+          out_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          print(f"已生成 {out_path}（包含 {len(assets)} 个平台产物，{len(recent_releases)} 条历史正式版日志）")
+          PY
+
+      - name: 清理旧 Nightly Release 并同步远端 Tag
+        # 仅在本次 Windows 打包成功后删除上一期 nightly Release，避免旧日期/SHA 的附件堆积。
+        run: |
+          set -euo pipefail
+          RESPONSE=$(curl -sS -w "\n%{http_code}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/nightly")
+          HTTP_CODE=$(printf '%s\n' "$RESPONSE" | tail -n 1)
+          BODY=$(printf '%s\n' "$RESPONSE" | sed '$d')
+
+          if [[ "$HTTP_CODE" == "200" ]]; then
+            RELEASE_ID=$(printf '%s' "$BODY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+            echo "删除旧的 nightly Release (id=${RELEASE_ID})..."
+            curl -fsSL -X DELETE \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}"
+          elif [[ "$HTTP_CODE" != "404" ]]; then
+            echo "::error::查询现有 nightly Release 失败 (HTTP ${HTTP_CODE}): ${BODY}"
+            exit 1
+          fi
+
+          # GitHub Releases API 对已存在 tag 会忽略 target_commitish，因此显式强推 refs/tags/nightly 指向本次提交。
+          git tag -f nightly "${GITHUB_SHA}"
+          git push --force origin refs/tags/nightly
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: nightly
+          name: ${{ needs.prepare.outputs.title }}
+          target_commitish: ${{ github.sha }}
+          body_path: RELEASE_NOTES.md
+          prerelease: true
+          make_latest: false
+          generate_release_notes: false
+          files: release-assets/*
+          fail_on_unmatched_files: true

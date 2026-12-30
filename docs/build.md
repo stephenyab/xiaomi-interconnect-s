@@ -63,15 +63,15 @@ Running a platform packaging script produces installers and `.sha256` checksum f
   - `dist/xiaomi-interconnect-*.deb`: System-wide package. Pick the file matching your host architecture in `dist/` and install with `sudo apt install ./<filename>.deb`.
   - `dist/xiaomi-interconnect-*.tar.gz`: Extract and run `./install.sh` (single-user installation into `~/.local/opt/xiaomi-interconnect`); uninstall with `~/.local/opt/xiaomi-interconnect/uninstall.sh`.
 
-### On-Demand Windows Packaging Without Creating a Release
+### On-Demand Windows Packaging and Nightly Release
 
-In GitHub Actions, open **Package → Run workflow** and choose a branch. CI builds only the Windows x64 application, on a GitHub-hosted `windows-latest` runner, using `scripts/package_release.ps1`; Linux and macOS application packages are no longer built in CI.
+In GitHub Actions, open **Package → Run workflow** and choose a branch. CI builds only the Windows x64 application, on a GitHub-hosted `windows-latest` runner, using `scripts/package_release.ps1`; Linux and macOS application packages are no longer built in CI. After a successful build, the workflow publishes or replaces the rolling `nightly` pre-release with the new ZIP, its `.sha256`, `SHA256SUMS.txt` and `update-manifest.json`, so only the latest build is kept.
 
 | Platform | Architectures | Packages |
 | :--- | :--- | :--- |
 | Windows | x64 | ZIP |
 
-Download `xiaomi-interconnect-<version>-windows-x64.zip` and its `.sha256` from the run's **Artifacts** (`windows-dist`, retained for 3 days). Each run uses the version string `<version>-test.<run_id>.<run_attempt>` and never creates or overwrites Git tags or Releases. Stable and Nightly releases invoke the same workflow via **Release**, building the Windows package with their own version numbers and build IDs.
+Each manual run uses the version string `<version>-nightly.<date>.<short_sha>` and moves the `nightly` tag to the built commit. The same files are also uploaded to the run's **Artifacts** (`windows-dist`, retained for 3 days). Official releases (`vX.Y.Z`) are still created by running **Release** manually with `channel=release`; the Release workflow reuses the same Windows build.
 
 ### Linux RPM Packaging
 

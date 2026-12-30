@@ -120,7 +120,7 @@ xiaomi-interconnect/
 │   ├── xiaomi_continuity_wire_invariants.md # Byte-level wire invariants (Chinese)
 │   ├── service_api.md                  # In-process Service API contract (Chinese)
 │   └── ui_architecture_and_modal_invariants.md # GPUI desktop UI architecture & modal invariants (Chinese)
-├── .github/workflows/                  # CI and Windows Release / Nightly pipelines (release.yml)
+├── .github/workflows/                  # CI and Windows Release / Nightly pipelines (release.yml, package.yml)
 ├── assets/                             # Source images, desktop templates, assets/macos/ (icon & Finder Sync), assets/windows/gpui_d3d11_shaders/
 ├── scripts/                            # Release packaging (.sh / .ps1), packaging/ install/uninstall, macOS dev scripts, check_arch.sh
 ├── Cargo.toml / Cargo.lock             # Main application manifest and lockfile (path dependency on interconnect-sdk/)

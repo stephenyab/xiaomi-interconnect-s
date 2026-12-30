@@ -63,15 +63,15 @@ rustup default stable
   - `dist/xiaomi-interconnect-*.deb` 用于系统级安装。在 `dist/` 中选择与本机架构匹配的文件，用 `sudo apt install ./文件名.deb` 安装。
   - `dist/xiaomi-interconnect-*.tar.gz`：解压后执行 `./install.sh`（单用户安装至 `~/.local/opt/xiaomi-interconnect`），卸载执行 `~/.local/opt/xiaomi-interconnect/uninstall.sh`。
 
-### 按需打包 Windows 应用（不发布 Release）
+### 按需打包 Windows 应用并发布 Nightly 预发布
 
-在 GitHub Actions 中选择 **Package → Run workflow**，选择分支即可。CI 只构建 Windows x64 应用，运行在 GitHub 托管的 `windows-latest` 运行器上，调用 `scripts/package_release.ps1`；Linux 和 macOS 应用包不再由 CI 构建。
+在 GitHub Actions 中选择 **Package → Run workflow**，选择分支即可。CI 只构建 Windows x64 应用，运行在 GitHub 托管的 `windows-latest` 运行器上，调用 `scripts/package_release.ps1`；Linux 和 macOS 应用包不再由 CI 构建。构建成功后会创建或替换固定 tag 为 `nightly` 的滚动预发布，附件为本次的 ZIP、`.sha256`、`SHA256SUMS.txt` 与 `update-manifest.json`，旧附件随之移除。
 
 | 平台 | 架构 | 安装包 |
 | :--- | :--- | :--- |
 | Windows | x64 | ZIP |
 
-完成后从该次运行的 **Artifacts** 下载 `windows-dist` 中的 `xiaomi-interconnect-<版本>-windows-x64.zip` 与 `.sha256`，保留期为 3 天。每次运行使用 `版本号-test.运行ID.尝试次数` 作为版本号，不会创建或覆盖标签和 Release。正式版和 Nightly 通过 **Release** 调用同一工作流，使用各自的版本号与构建标识构建 Windows 安装包。
+每次手动运行使用 `版本号-nightly.日期.短提交` 作为版本号，并把 `nightly` 标签移动到本次构建提交；同样的文件也会上传到该次运行的 **Artifacts**（`windows-dist`，保留 3 天）。正式版（`vX.Y.Z`）仍通过手动运行 **Release** 并选择 `channel=release` 创建，Release 工作流复用同一套 Windows 构建。
 
 ### Linux RPM 打包
 
