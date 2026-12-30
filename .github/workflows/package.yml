@@ -66,6 +66,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Switch build timezone to China Standard Time
+        # 托管 runner 默认 UTC，而 Compress-Archive 按打包机本地时区写入 ZIP 条目时间，
+        # 解压到东八区后“修改时间”会少 8 小时；仅切换本任务时区，版本号与 manifest 的 UTC 时间戳不受影响。
+        run: |
+          tzutil /s "China Standard Time"
+          (Get-TimeZone).Id
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
