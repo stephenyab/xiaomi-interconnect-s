@@ -369,6 +369,11 @@ check_absent \
     '\.text_size\(px\((11\.?0?|11\.5|12\.?0?|12\.5|13\.?0?|13\.5|14\.?0?|14\.5|15\.?0?)\)\)|\.rounded\(px\((4|6|7|8|10|12|14|16)\.0\)\)' src/gpui_app/
 
 check_absent \
+    "GPUI 字体探测与文本渲染模式配置必须统一收口至 text_setup.rs" \
+    '\b(all_font_names|set_text_rendering_mode)\s*\(' \
+    src/gpui_app/ --glob '*.rs' --glob '!text_setup.rs'
+
+check_absent \
     "设置中心界面文案禁止使用中点符号「·」拼接字段" \
     '·' src/gpui_app/views/control_center/ --glob '*.rs'
 
@@ -558,57 +563,28 @@ if ! rg -q 'DxgiFromVisual' src/services/mirror/wgpu_window/renderer.rs; then
     FAILED=1
 fi
 
-# Windows D3D11 预编译着色器防回退门禁
-if ! python3 - <<'PY'
-import pathlib, re, struct, sys
-
-cfg_text = pathlib.Path(".cargo/config.toml").read_text(encoding="utf-8")
-if "GPUI_SHADERS_DIR" not in cfg_text or "assets/windows/gpui_d3d11_shaders" not in cfg_text:
-    print("[门禁失败] .cargo/config.toml 必须配置 GPUI_SHADERS_DIR 指向 assets/windows/gpui_d3d11_shaders", file=sys.stderr)
-    sys.exit(1)
-
-shader_dir = pathlib.Path("assets/windows/gpui_d3d11_shaders")
-modules = [
-    "quad", "opaque_quad", "shadow", "path_tile",
-    "underline", "monochrome_sprite", "subpixel_sprite", "polychrome_sprite",
-]
-for mod in modules:
-    for suffix in ("vs", "ps"):
-        path = shader_dir / f"{mod}_{suffix}.cso"
-        if not path.is_file():
-            print(f"[门禁失败] 缺少 Windows D3D11 预编译着色器: {path}", file=sys.stderr)
-            sys.exit(1)
-        raw = path.read_bytes()
-        if len(raw) < 28 or raw[:4] != b"DXBC" or struct.unpack_from("<I", raw, 24)[0] != len(raw):
-            print(f"[门禁失败] Windows D3D11 预编译着色器格式无效: {path}", file=sys.stderr)
-            sys.exit(1)
-
-checksum_file = shader_dir / "CRATE_CHECKSUM"
-if not checksum_file.is_file():
-    print(f"[门禁失败] 缺少 {checksum_file}", file=sys.stderr)
-    sys.exit(1)
-expected_checksum = checksum_file.read_text(encoding="utf-8").strip()
-
-lock_text = pathlib.Path("Cargo.lock").read_text(encoding="utf-8")
-match = re.search(
-    r'\[\[package\]\]\s+name = "gpui_renderer_d3d11"\s+version = "[^"]+"\s+source = "[^"]+"\s+checksum = "([0-9a-f]+)"',
-    lock_text,
-)
-if not match:
-    print("[门禁失败] Cargo.lock 中未找到 gpui_renderer_d3d11 包条目", file=sys.stderr)
-    sys.exit(1)
-actual_checksum = match.group(1)
-if actual_checksum != expected_checksum:
-    print(
-        f"[门禁失败] gpui_renderer_d3d11 校验和已变更（Cargo.lock={actual_checksum}, CRATE_CHECKSUM={expected_checksum}），"
-        "请使用 scripts/gen_gpui_shaders.sh 重新生成 .cso 并更新 CRATE_CHECKSUM",
-        file=sys.stderr,
-    )
-    sys.exit(1)
-PY
-then
+# Windows D3D11 预编译着色器防回退门禁（强制要求微软原生 fxc.exe 产物，永久禁止 Wine vkd3d-shader 回流）
+if ! python3 scripts/check_d3d11_shaders.py --self-test >/dev/null; then
+    echo "[门禁失败] scripts/check_d3d11_shaders.py --self-test 自检失败"
+    echo "scripts/check_d3d11_shaders.py"
+    echo
     FAILED=1
 fi
+
+if ! python3 scripts/check_d3d11_shaders.py --require-microsoft-fxc; then
+    FAILED=1
+fi
+
+# 界面偏好（ui_prefs.json）与 Windows DirectComposition 兼容开关单源防回退门禁
+check_absent \
+    "ui_prefs.json 必须统一收口至 src/host/ui_prefs.rs，禁止在其他模块直接拼接或读写" \
+    'ui_prefs\.json' \
+    src/ --glob '*.rs' --glob '!**/host/ui_prefs.rs'
+
+check_absent \
+    "GPUI_DISABLE_DIRECT_COMPOSITION 环境变量读写必须统一收口至 src/host/ui_prefs.rs" \
+    'GPUI_DISABLE_DIRECT_COMPOSITION' \
+    src/ --glob '*.rs' --glob '!**/host/ui_prefs.rs'
 
 # 单网卡并发直连防回退门禁（docs/single_nic_concurrent_direct_plan.md §13.2）
 check_absent \
@@ -737,6 +713,7 @@ scan_targets = [
     pathlib.Path("src/daemon/tray.rs"),
     pathlib.Path("src/host/notify.rs"),
     pathlib.Path("src/host/notify"),
+    pathlib.Path("src/host/windows_context_menu.rs"),
     pathlib.Path("src/application_api/error.rs"),
     pathlib.Path("src/application_api/settings.rs"),
 ]
@@ -1223,6 +1200,104 @@ if errors:
     sys.exit(1)
 PY
 then
+    FAILED=1
+fi
+
+# Windows 远程文件单一原生 SMB2 数据面防回退门禁：
+# 1. 禁止重新引入 SmbClientBackend、backend_smb2.rs、windows_smb.rs 或 windows/backend.rs 平行副本；
+# 2. 禁止在 src/services/remote_file/windows/ 中重复定义 trait RemoteFsBackend / RemoteFsFile；
+# 3. 校验 smb.rs 中 run_smbclient_cmd 与 list_via_smbclient 保持 #[cfg(not(windows))]，避免 Windows 回退命令行 smbclient。
+if ! python3 - <<'PY'
+import pathlib, re, sys
+
+errors = []
+for forbidden_file in (
+    "src/services/remote_file/backend_smb2.rs",
+    "src/services/remote_file/windows_smb.rs",
+    "src/services/remote_file/windows/backend.rs",
+):
+    if pathlib.Path(forbidden_file).exists():
+        errors.append(f"禁止重新引入平行 SMB 数据面文件: {forbidden_file}")
+
+remote_root = pathlib.Path("src/services/remote_file")
+for path in sorted(remote_root.rglob("*.rs")):
+    rel = path.as_posix()
+    text = path.read_text(encoding="utf-8")
+    if "SmbClientBackend" in text:
+        errors.append(f"{rel}: 禁止重新引入 SmbClientBackend，Windows 须统一走 smb2_windows::WindowsSmbBackend")
+    if rel.startswith("src/services/remote_file/windows/"):
+        if re.search(r'\btrait\s+RemoteFs(?:Backend|File)\b', text):
+            errors.append(f"{rel}: 禁止在 windows 子模块重复定义 RemoteFsBackend/RemoteFsFile，须复用 backend.rs")
+
+smb_rs = pathlib.Path("src/services/remote_file/smb.rs")
+if smb_rs.is_file():
+    smb_text = smb_rs.read_text(encoding="utf-8")
+    for fn_name in ("run_smbclient_cmd", "list_via_smbclient"):
+        pattern = rf'#\[cfg\(not\(windows\)\)\]\s*\n\s*pub\(super\)\s+fn\s+{fn_name}\b'
+        if not re.search(pattern, smb_text):
+            errors.append(f"src/services/remote_file/smb.rs: {fn_name} 必须保持 #[cfg(not(windows))] 隔离")
+
+if errors:
+    print("[门禁失败] Windows 远程文件单一 SMB2 数据面门禁未通过：", file=sys.stderr)
+    for err in errors:
+        print("  " + err, file=sys.stderr)
+    sys.exit(1)
+PY
+then
+    FAILED=1
+fi
+
+if ! python3 - <<'PY'
+import pathlib, re, sys
+
+lock_text = pathlib.Path("Cargo.lock").read_text(encoding="utf-8")
+smb_crates = ("smb", "smb-dtyp", "smb-fscc", "smb-msg", "smb-rpc", "smb-transport")
+versions = {}
+for name in smb_crates:
+    matches = re.findall(
+        rf'\[\[package\]\]\s+name = "{re.escape(name)}"\s+version = "([^"]+)"',
+        lock_text,
+    )
+    if len(matches) != 1:
+        print(
+            f"[门禁失败] Cargo.lock 中 `{name}` 期望恰好 1 个版本条目，实际找到 {len(matches)} 个: {matches}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    versions[name] = matches[0]
+
+expected = versions["smb"]
+mismatched = {k: v for k, v in versions.items() if v != expected}
+if mismatched:
+    print(
+        f"[门禁失败] Cargo.lock 中 smb 子 crate 版本与 smb ({expected}) 不一致: {mismatched}；"
+        "上游 smb-rs 0.10.x 存在破坏性变更，必须通过 cargo update --precise 将全部 smb-* 子 crate 锁齐到同一版本",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
+then
+    FAILED=1
+fi
+
+# Windows 右键互传菜单与 SendTo 单一事实源防回退门禁
+if [[ ! -f "src/host/windows_context_menu.rs" ]]; then
+    echo "[门禁失败] 缺少 Windows 右键互传菜单宿主模块 src/host/windows_context_menu.rs"
+    echo "src/host/windows_context_menu.rs"
+    echo
+    FAILED=1
+fi
+
+check_absent \
+    "Windows 右键互传注册表键与 FOLDERID_SendTo 只能出现在 src/host/windows_context_menu.rs" \
+    'XiaomiInterconnectMiShare|FOLDERID_SendTo' \
+    src/ --glob '*.rs' --glob '!**/host/windows_context_menu.rs'
+
+if ! rg -q -- '--mishare-send' src/main.rs \
+    || ! rg -q 'windows_context_menu::sync_if_enabled' src/daemon/mod.rs; then
+    echo "[门禁失败] src/main.rs 必须支持 --mishare-send 且 src/daemon/mod.rs 须在启动时调用 windows_context_menu::sync_if_enabled 自校正"
+    echo "src/main.rs / src/daemon/mod.rs"
+    echo
     FAILED=1
 fi
 

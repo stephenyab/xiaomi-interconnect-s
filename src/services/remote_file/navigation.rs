@@ -23,16 +23,40 @@ impl RemoteFileService {
             .map(|ctx| ctx.state.clone());
 
         if let Some(state) = &state_opt {
-            if let Some(mount_root) = &state.local_mount_path {
-                if let Ok(entries) = Self::list_via_local_mount(mount_root, &norm_dir) {
-                    self.index_discovered_entries(device_id, &entries);
-                    return Ok(entries);
+            #[cfg(target_os = "windows")]
+            {
+                if state.samba_info.is_some() && !state.peer_ip.is_empty() {
+                    // Windows 优先直连统一原生 SMB2 数据面，避免经由 Dokan 挂载盘符回环重入。
+                    if let Ok(entries) = self
+                        .windows_smb_backend(device_id)
+                        .and_then(|backend| backend.list_directory(&norm_dir))
+                    {
+                        let entries: Vec<RemoteFileEntry> =
+                            entries.iter().map(backend::RemoteFsMetadata::to_entry).collect();
+                        self.index_discovered_entries(device_id, &entries);
+                        return Ok(entries);
+                    }
+                } else if let Some(mount_root) = &state.local_mount_path {
+                    if let Ok(entries) = Self::list_via_local_mount(mount_root, &norm_dir) {
+                        self.index_discovered_entries(device_id, &entries);
+                        return Ok(entries);
+                    }
                 }
             }
-            if let (Some(samba), false) = (&state.samba_info, state.peer_ip.is_empty()) {
-                if let Ok(entries) = Self::list_via_smbclient(&state.peer_ip, samba, &norm_dir) {
-                    self.index_discovered_entries(device_id, &entries);
-                    return Ok(entries);
+            #[cfg(not(target_os = "windows"))]
+            {
+                if let Some(mount_root) = &state.local_mount_path {
+                    if let Ok(entries) = Self::list_via_local_mount(mount_root, &norm_dir) {
+                        self.index_discovered_entries(device_id, &entries);
+                        return Ok(entries);
+                    }
+                }
+                if let (Some(samba), false) = (&state.samba_info, state.peer_ip.is_empty()) {
+                    if let Ok(entries) = Self::list_via_smbclient(&state.peer_ip, samba, &norm_dir)
+                    {
+                        self.index_discovered_entries(device_id, &entries);
+                        return Ok(entries);
+                    }
                 }
             }
         }
@@ -75,7 +99,36 @@ impl RemoteFileService {
                 .ok()
                 .and_then(|session| session.devices.get(device_id).map(|ctx| ctx.state.clone()))
             {
-                if let Some(mount_root) = &state.local_mount_path {
+                #[cfg(target_os = "windows")]
+                let scanned_via_smb = if state.samba_info.is_some() && !state.peer_ip.is_empty() {
+                    if let Ok(backend) = self.windows_smb_backend(device_id) {
+                        for folder in [
+                            "/sdcard/DCIM/Camera",
+                            "/sdcard/Pictures",
+                            "/sdcard/Download",
+                            "/sdcard/Documents",
+                            "/sdcard/Movies",
+                            "/sdcard/Music",
+                        ] {
+                            if let Ok(entries) = backend.list_directory(folder) {
+                                let entries: Vec<RemoteFileEntry> = entries
+                                    .iter()
+                                    .map(backend::RemoteFsMetadata::to_entry)
+                                    .collect();
+                                self.index_discovered_entries(device_id, &entries);
+                            }
+                        }
+                    }
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(target_os = "windows"))]
+                let scanned_via_smb = false;
+
+                if scanned_via_smb {
+                    // Windows 已复用单一 SMB2 会话扫描常用目录，无需再走挂载盘符或 smbclient。
+                } else if let Some(mount_root) = &state.local_mount_path {
                     for folder in [
                         "/sdcard/DCIM/Camera",
                         "/sdcard/Pictures",
@@ -89,18 +142,25 @@ impl RemoteFileService {
                             self.index_discovered_entries(device_id, &entries);
                         }
                     }
-                } else if let (Some(samba), false) = (&state.samba_info, state.peer_ip.is_empty()) {
-                    for folder in [
-                        "/sdcard/DCIM/Camera",
-                        "/sdcard/Pictures",
-                        "/sdcard/Download",
-                        "/sdcard/Documents",
-                        "/sdcard/Movies",
-                        "/sdcard/Music",
-                    ] {
-                        if let Ok(entries) = Self::list_via_smbclient(&state.peer_ip, samba, folder)
-                        {
-                            self.index_discovered_entries(device_id, &entries);
+                } else if !cfg!(target_os = "windows")
+                    && state.samba_info.is_some()
+                    && !state.peer_ip.is_empty()
+                {
+                    #[cfg(not(target_os = "windows"))]
+                    if let Some(samba) = &state.samba_info {
+                        for folder in [
+                            "/sdcard/DCIM/Camera",
+                            "/sdcard/Pictures",
+                            "/sdcard/Download",
+                            "/sdcard/Documents",
+                            "/sdcard/Movies",
+                            "/sdcard/Music",
+                        ] {
+                            if let Ok(entries) =
+                                Self::list_via_smbclient(&state.peer_ip, samba, folder)
+                            {
+                                self.index_discovered_entries(device_id, &entries);
+                            }
                         }
                     }
                 } else if !state.peer_ip.is_empty() {
@@ -148,7 +208,9 @@ impl RemoteFileService {
         if let Ok(session) = self.session.read() {
             if let Some(ctx) = session.devices.get(device_id) {
                 for item in &ctx.search_results {
-                    if item.name.to_lowercase().contains(&q) || item.path.to_lowercase().contains(&q) {
+                    if index_store::contains_case_insensitive_lower(&item.name, &q)
+                        || index_store::contains_case_insensitive_lower(&item.path, &q)
+                    {
                         merged.insert(item.path.clone(), item.clone());
                     }
                 }
@@ -205,5 +267,79 @@ mod tests {
         let live = service.list_directory(peer, "/sdcard").unwrap();
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].name, "Download");
+    }
+
+    #[test]
+    fn search_files_deduplicates_by_path_and_orders_dirs_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = RemoteFileService::new("fixture-local", dir.path());
+        let peer = "FEED0003";
+
+        let make = |path: &str, name: &str, is_dir: bool, modified_at: i64| RemoteFileEntry {
+            id: path.to_string(),
+            name: name.to_string(),
+            path: path.to_string(),
+            parent_path: RemoteFileService::parent_remote_path(path),
+            is_dir,
+            size: if is_dir { 0 } else { 512 },
+            modified_at,
+            mime_type: if is_dir {
+                "inode/directory".into()
+            } else {
+                "text/plain".into()
+            },
+            category: RemoteFileCategory::Document,
+            source_engine: RemoteFileEngineKind::MilinkDistributedRpc,
+            mirror_resource_url: None,
+            local_cache_path: None,
+        };
+
+        // 本地索引包含重复路径与不同时间戳条目
+        service
+            .upsert_entries(
+                peer,
+                vec![
+                    make("/sdcard/Docs/报告单_01.pdf", "报告单_01.pdf", false, 100),
+                    make("/sdcard/Docs/报告单目录", "报告单目录", true, 50),
+                ],
+                false,
+            )
+            .unwrap();
+
+        // 内存搜索缓存包含同路径条目、仅内存命中的条目与不匹配条目
+        {
+            let norm = canonical_peer_key(peer);
+            let mut session = service.session.write().unwrap();
+            let ctx = session.device_mut(&norm);
+            ctx.search_results.push(make(
+                "/sdcard/Docs/报告单_01.pdf",
+                "报告单_01.pdf",
+                false,
+                100,
+            ));
+            ctx.search_results.push(make(
+                "/sdcard/Docs/报告单_02.pdf",
+                "报告单_02.pdf",
+                false,
+                200,
+            ));
+            ctx.search_results.push(make(
+                "/sdcard/Docs/unrelated.txt",
+                "unrelated.txt",
+                false,
+                999,
+            ));
+        }
+
+        let results = service.search_files(peer, "报告单");
+        let paths: Vec<&str> = results.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/sdcard/Docs/报告单目录",
+                "/sdcard/Docs/报告单_02.pdf",
+                "/sdcard/Docs/报告单_01.pdf",
+            ]
+        );
     }
 }

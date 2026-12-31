@@ -5,15 +5,23 @@ use std::{fs, io::Read};
 
 mod kcp;
 
-fn capture(work: impl FnOnce()) -> Vec<Record> {
-    let (tx, rx) = mpsc::sync_channel(32);
+pub(crate) fn capture_with_role(role: Role, work: impl FnOnce()) -> Vec<Record> {
+    let (tx, rx) = mpsc::sync_channel(128);
     let layer = LogLayer {
-        role: Role::App,
+        role,
         tx,
         health: Arc::default(),
     };
     tracing::subscriber::with_default(Registry::default().with(layer), work);
     rx.try_iter().flatten().map(|record| *record).collect()
+}
+
+pub(crate) fn checked_record(bytes: &[u8]) -> Option<Record> {
+    Record::checked(bytes)
+}
+
+pub(crate) fn capture(work: impl FnOnce()) -> Vec<Record> {
+    capture_with_role(Role::App, work)
 }
 
 pub(crate) fn write_example(dir: &Path) {

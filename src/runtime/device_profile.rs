@@ -95,7 +95,8 @@ impl Runtime {
         let id = &local.device_id;
         let host = &self.plugin_host;
         host.handoff.replace_local_id(id);
-        host.mirror_cast.replace_local_identity(id, local.device_type == DeviceMode::MacBook.device_type());
+        let mode = DeviceMode::from_device_type(local.device_type).unwrap_or(DeviceMode::XiaomiPc);
+        host.mirror_cast.replace_local_identity(id, mode);
         host.mirror_cast.set_local_device_name(&local.device_name);
         host.miplay_signaling.replace_local_id(crc16_miplay_id(id));
     }
@@ -297,6 +298,8 @@ impl Runtime {
         self.stop_xiaomi_inbound_service();
         self.transport.mishare_tcp_listener.teardown(|listener| listener.stop());
         if changes_store {
+            #[cfg(target_os = "windows")]
+            let _ = self.plugin_host.virtual_drive_manager.clear();
             self.plugin_host.remote_file.clear_account_state();
             self.plugin_host.ringfind.impl_handle().clear_remote();
             self.plugin_host.trust_service.clear_account_state();

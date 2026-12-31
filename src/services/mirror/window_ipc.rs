@@ -126,19 +126,61 @@ pub(crate) enum HostControl {
         initial_aspect: Option<f32>,
         audio_enabled: bool,
         corner_radii_cfg: Option<CornerRadiiSpec>,
-        /// 是否为独立应用子屏（`screen_id > 0`），用于避免套用手机主屏默认大圆角遮罩。
+        /// 手机当前是否处于锁屏态且本机身份允许快捷解锁。
         #[serde(default)]
-        is_subscreen: bool,
+        phone_locked: bool,
+        /// 当前是否已有跨端解锁请求正在进行中。
+        #[serde(default)]
+        unlock_in_progress: bool,
+        /// 宿主请求恢复投屏窗口前台焦点的单调代次（`0` 表示无请求）。
+        #[serde(default)]
+        focus_generation: u64,
     },
     DisplayState {
         aspect: Option<f32>,
         audio_enabled: bool,
         corner_radii_cfg: Option<CornerRadiiSpec>,
-        /// 是否为独立应用子屏（`screen_id > 0`）。
+        /// 手机当前是否处于锁屏态且本机身份允许快捷解锁。
         #[serde(default)]
-        is_subscreen: bool,
+        phone_locked: bool,
+        /// 当前是否已有跨端解锁请求正在进行中。
+        #[serde(default)]
+        unlock_in_progress: bool,
+        /// 宿主请求恢复投屏窗口前台焦点的单调代次（`0` 表示无请求）。
+        #[serde(default)]
+        focus_generation: u64,
     },
     Stop,
+}
+
+/// 投屏渲染窗口初始化的脱敏阶段标识，用于跨进程 IPC 失败归因与结构化诊断日志。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum MirrorInitStage {
+    /// 旧版子进程未上报阶段或无法归因的阶段。
+    #[default]
+    Unknown,
+    /// 子进程连接宿主 IPC 端点并完成 `Hello` 握手。
+    IpcConnect,
+    /// 子进程读取宿主下发的 `HostControl::Init`。
+    InitRecv,
+    /// 初始化视频解码器。
+    Decoder,
+    /// 创建原生平台窗口。
+    NativeWindow,
+    /// 创建 WGPU Instance 与 Surface。
+    Surface,
+    /// 请求 WGPU 适配器（硬件优先，失败后尝试软件回退）。
+    Adapter,
+    /// 请求 WGPU Device 与 Queue。
+    Device,
+    /// 查询表面能力并执行首次 `surface.configure`。
+    SurfaceConfigure,
+    /// 编译着色器并创建渲染管线与初始 YUV 纹理资源。
+    Pipeline,
+    /// 提交首帧渲染呈现。
+    FirstFrame,
+    /// 等待窗口初始化结果转发超时或通道断开。
+    ReadyForward,
 }
 
 /// 投屏窗口子进程发送给宿主的生命周期与反控事件（`tag = 3`）。
@@ -150,6 +192,8 @@ pub(crate) enum WindowEvent {
     Ready,
     Failed {
         reason: String,
+        #[serde(default)]
+        stage: MirrorInitStage,
     },
     Finger {
         action: i32,
@@ -168,6 +212,7 @@ pub(crate) enum WindowEvent {
     },
     RequestIdr,
     ToggleAudio,
+    UnlockPhone,
     Closed,
 }
 
@@ -1067,7 +1112,9 @@ mod tests {
                 HostMessage::Control(HostControl::Init {
                     codec: MirrorCodecWire::H264,
                     audio_enabled: true,
-                    is_subscreen: true,
+                    phone_locked: true,
+                    unlock_in_progress: false,
+                    focus_generation: 0,
                     ..
                 })
             ));
@@ -1103,9 +1150,15 @@ mod tests {
                         bottom_left: 60,
                         bottom_right: 60,
                     }),
-                    is_subscreen: true,
+                    phone_locked: true,
+                    unlock_in_progress: true,
+                    focus_generation: 2,
                 })
             );
+
+            writer
+                .write_window_event(&WindowEvent::UnlockPhone)
+                .expect("发送快捷解锁事件");
 
             writer
                 .write_window_event(&WindowEvent::Finger {
@@ -1132,7 +1185,9 @@ mod tests {
                 initial_aspect: Some(9.0 / 20.0),
                 audio_enabled: true,
                 corner_radii_cfg: None,
-                is_subscreen: true,
+                phone_locked: true,
+                unlock_in_progress: false,
+                focus_generation: 0,
             })
             .expect("写入 Init");
 
@@ -1156,10 +1211,16 @@ mod tests {
                     bottom_left: 60,
                     bottom_right: 60,
                 }),
-                is_subscreen: true,
+                phone_locked: true,
+                unlock_in_progress: true,
+                focus_generation: 2,
             })
             .expect("写入显示状态");
 
+        assert_eq!(
+            host_reader.read_window_event().expect("读取快捷解锁事件"),
+            Some(WindowEvent::UnlockPhone)
+        );
         assert_eq!(
             host_reader.read_window_event().expect("读取触控事件"),
             Some(WindowEvent::Finger {
@@ -1173,6 +1234,34 @@ mod tests {
         drop(host_writer);
         drop(host_reader);
         client_thread.join().expect("客户端线程正常结束");
+
+        // 兼容旧版宿主携带的 `is_subscreen` 字段，反序列化时应静默忽略，新增锁屏字段默认 false。
+        let legacy_init: HostControl = serde_json::from_str(
+            r#"{"Init":{"title":"测试设备","source_ip":"192.0.2.10","codec":"H264","initial_aspect":0.5,"audio_enabled":true,"corner_radii_cfg":null,"is_subscreen":true}}"#,
+        )
+        .expect("旧版含 is_subscreen 字段的 Init JSON 应兼容反序列化");
+        assert!(matches!(
+            legacy_init,
+            HostControl::Init {
+                phone_locked: false,
+                unlock_in_progress: false,
+                focus_generation: 0,
+                ..
+            }
+        ));
+        let legacy_state: HostControl = serde_json::from_str(
+            r#"{"DisplayState":{"aspect":0.5,"audio_enabled":false,"corner_radii_cfg":null,"is_subscreen":true}}"#,
+        )
+        .expect("旧版含 is_subscreen 字段的 DisplayState JSON 应兼容反序列化");
+        assert!(matches!(
+            legacy_state,
+            HostControl::DisplayState {
+                phone_locked: false,
+                unlock_in_progress: false,
+                focus_generation: 0,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1298,5 +1387,47 @@ mod tests {
 
         let _ = done_tx.send(());
         client_thread.join().expect("客户端线程结束");
+    }
+
+    #[test]
+    fn window_event_failed_stage_roundtrip_and_legacy_default() {
+        let base_dir = cfg!(unix).then(|| Path::new("/tmp"));
+        let server = MirrorIpcServer::bind(base_dir).expect("绑定投屏通道");
+        let endpoint = server.endpoint().to_string();
+        let token = server.token().to_string();
+
+        let expected = WindowEvent::Failed {
+            reason: "mock-adapter-failed".into(),
+            stage: MirrorInitStage::Adapter,
+        };
+        let to_send = expected.clone();
+        let client_thread = std::thread::spawn(move || {
+            let (_reader, mut writer) =
+                connect_mirror_window(&endpoint, &token).expect("客户端握手连接");
+            writer
+                .write_window_event(&to_send)
+                .expect("发送带阶段的 Failed 事件");
+        });
+
+        let (mut host_reader, _host_writer) = server
+            .accept_with_timeout(Duration::from_secs(2))
+            .expect("服务端接受连接");
+        let received = host_reader
+            .read_window_event()
+            .expect("读取 Failed 事件")
+            .expect("应收到 Failed 事件");
+        assert_eq!(received, expected);
+        client_thread.join().expect("客户端线程结束");
+
+        let legacy: WindowEvent =
+            serde_json::from_str(r#"{"Failed":{"reason":"legacy-without-stage"}}"#)
+                .expect("旧版不含 stage 字段的 Failed JSON 应兼容反序列化");
+        assert_eq!(
+            legacy,
+            WindowEvent::Failed {
+                reason: "legacy-without-stage".into(),
+                stage: MirrorInitStage::Unknown,
+            }
+        );
     }
 }

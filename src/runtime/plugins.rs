@@ -101,6 +101,9 @@ pub struct PluginHost {
     pub hotspot: Arc<HotspotService>,
     /// `com.milink.service:DistributedFile` + `MiDFS/SMB` + `Mirror 65538` 远程文件管理服务。
     pub remote_file: Arc<RemoteFileService>,
+    /// Windows Dokan 2 虚拟盘挂载与卸载生命周期管理器。
+    #[cfg(target_os = "windows")]
+    pub virtual_drive_manager: Arc<crate::services::remote_file::windows::VirtualDriveManager>,
     /// 如实向对端设备上报的本地 Networking 属性表。
     pub properties: Arc<PropertyRegistry>,
     /// 投屏与应用流转有效开关（受总开关与投屏分项开关共同控制）。
@@ -225,6 +228,7 @@ impl PluginHost {
             local_device_id.clone(),
             local_caps.device_name.clone(),
         ));
+        mirror_cast.set_local_device_mode(mode);
         {
             let cast_for_ready = Arc::clone(&cast);
             let mirror_cast_for_ip = Arc::clone(&mirror_cast);
@@ -278,8 +282,29 @@ impl PluginHost {
         let aiot = Arc::new(AiotActionService::new());
         aiot.set_mirror_bridge(Arc::new(CastSessionBridge::new(Arc::clone(&cast))));
         let remote_file = Arc::new(RemoteFileService::new(local_device_id.clone(), data_dir));
+        #[cfg(target_os = "windows")]
+        let virtual_drive_manager = Arc::new(
+            crate::services::remote_file::windows::VirtualDriveManager::new(),
+        );
+        #[cfg(target_os = "windows")]
+        {
+            let manager_for_disconnect = virtual_drive_manager.clone();
+            let remote_for_disconnect = Arc::downgrade(&remote_file);
+            remote_file.set_mount_disconnect_handler(Arc::new(move |device_id| {
+                let _ = manager_for_disconnect.unmount_device(device_id);
+                if let Some(remote) = remote_for_disconnect.upgrade() {
+                    remote.set_local_mount_path(device_id, None);
+                }
+            }));
+        }
         let remote_feedback = Arc::downgrade(&remote_file);
         let mirror_for_remote = mirror_cast.clone();
+        let bus_for_wake = Arc::clone(&service_bus);
+        let business_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            bus_for_wake.wake_business_loop();
+        });
+        notify_trans.set_business_wake(Arc::clone(&business_wake));
+        remote_file.set_business_wake(Arc::clone(&business_wake));
         remote_file.set_connect_handler(Arc::new(move |device_id| {
             if service_bus.send(crate::runtime::service_bus::XiaomiServiceCommand::StartRoutePlan {
                 target_device_id: device_id.to_string(),
@@ -302,6 +327,7 @@ impl PluginHost {
         let handoff = Arc::new(HandoffService::new(local_device_id.clone()));
         let kv_sync = Arc::new(KvSyncService::new(local_device_id.clone()));
         let hotspot = Arc::new(HotspotService::new());
+        hotspot.set_business_wake(Arc::clone(&business_wake));
         let registry = Arc::new(interconnect_core::sdk::ServiceRegistry::default());
         let clipboard_stream = crate::services::clipboard::channel_adapter::ClipboardChannelAdapter::register(&registry)
             .expect("剪贴板数据通道注册应唯一");
@@ -419,6 +445,8 @@ impl PluginHost {
             synergy: Arc::new(SynergyService::new()),
             hotspot,
             remote_file,
+            #[cfg(target_os = "windows")]
+            virtual_drive_manager,
             properties: Arc::new(PropertyRegistry::for_linux(&local_caps)),
             mirror_relay_enabled: std::sync::atomic::AtomicBool::new(true),
             sessions: LatchMutex::new(SessionHandle::new(route_policy.clone())),
@@ -821,6 +849,11 @@ impl PluginHost {
             }
         }
         delivered
+    }
+
+    /// 返回是否存在尚未清空的插件出站队列，供业务线程决定是否保持短周期刷新。
+    pub(crate) fn has_pending_outbound(&self) -> bool {
+        self.remote_file.has_outbound_rpc() || self.hotspot.has_pending_outbound()
     }
 
     /// 排空全部已注册活跃对等设备的出站队列（支持单设备及多设备并发连接）。

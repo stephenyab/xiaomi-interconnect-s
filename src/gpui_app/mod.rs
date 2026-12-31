@@ -4,7 +4,10 @@
 pub mod assets;
 pub mod components;
 mod desktop_events;
+#[cfg(target_os = "macos")]
+mod macos_unlock_guard;
 mod store;
+pub(crate) mod text_setup;
 pub mod theme;
 pub mod views;
 pub mod workspace;
@@ -107,18 +110,6 @@ fn build_gpui_application(role: MacosGpuiWindowRole) -> gpui::Application {
     #[cfg(not(target_os = "macos"))]
     let _ = role;
     app
-}
-
-/// 设置当前进程的文字渲染方式；Windows 固定使用灰度抗锯齿，其余平台保留平台默认。
-///
-/// GPUI 在 Windows 上会根据系统 ClearType 设置启用 DirectWrite 亚像素字形（dual-source blending）路径；
-/// 部分显卡/驱动组合下该路径不产生可见像素，表现为图标、图片正常而全部文字不可见。
-/// 灰度抗锯齿走已验证正常的 monochrome 字形管线，因此这里在创建任何窗口之前强制启用。
-fn configure_text_rendering(cx: &mut App) {
-    #[cfg(target_os = "windows")]
-    cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
-    #[cfg(not(target_os = "windows"))]
-    let _ = cx;
 }
 
 /// 按窗口角色收敛 macOS 激活策略并置前激活当前 GPUI 进程。
@@ -301,6 +292,7 @@ fn open_mishare_confirm_window_in_app(
             ..Default::default()
         },
         move |window, cx| {
+            text_setup::log_window_gpu_diagnostics(window);
             window.on_window_should_close(cx, move |_window, cx| {
                 if !decision_sent_close.swap(true, std::sync::atomic::Ordering::AcqRel) {
                     if let Some(reply) = &reply_close {
@@ -373,7 +365,7 @@ pub fn run_mishare_confirm_window(
     optimize_gui_process_memory_and_gpu();
     build_gpui_application(MacosGpuiWindowRole::AuxiliaryDialog).run(move |cx: &mut App| {
         cx.set_quit_mode(gpui::QuitMode::LastWindowClosed);
-        configure_text_rendering(cx);
+        text_setup::configure_text_setup(cx);
         components::focus::bind_keys(cx);
         mishare_window::bind_mishare_window_keys(cx);
         open_mishare_confirm_window_in_app(
@@ -425,7 +417,7 @@ fn run_mishare_confirm_ipc_window(
     optimize_gui_process_memory_and_gpu();
     build_gpui_application(MacosGpuiWindowRole::AuxiliaryDialog).run(move |cx: &mut App| {
             cx.set_quit_mode(gpui::QuitMode::LastWindowClosed);
-            configure_text_rendering(cx);
+            text_setup::configure_text_setup(cx);
             components::focus::bind_keys(cx);
             mishare_window::bind_mishare_window_keys(cx);
             open_mishare_confirm_window_in_app(
@@ -621,7 +613,7 @@ pub(crate) fn run_ui_process(data_dir: PathBuf, dev_attach: bool) {
     }
     app.run(move |cx: &mut App| {
         cx.set_quit_mode(gpui::QuitMode::LastWindowClosed);
-        configure_text_rendering(cx);
+        text_setup::configure_text_setup(cx);
         text_input::bind_text_input_keys(cx);
         components::focus::bind_keys(cx);
         workspace::bind_workspace_keys(cx);
@@ -648,6 +640,7 @@ pub(crate) fn run_ui_process(data_dir: PathBuf, dev_attach: bool) {
                 ..Default::default()
             },
             move |window, cx| {
+                text_setup::log_window_gpu_diagnostics(window);
                 window.on_window_should_close(cx, |window, _cx| {
                     handle_main_window_close(window)
                 });
